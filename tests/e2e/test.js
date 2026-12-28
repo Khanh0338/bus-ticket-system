@@ -1,0 +1,220 @@
+// Kiểm thử đầu-cuối qua Gateway trên hệ thống đang chạy (nên dùng DB trống).
+// Chạy: node tests/e2e/test.js   (biến: API, ADMIN_EMAIL, ADMIN_PASSWORD, BANK_WEBHOOK_KEY, NOTIFICATION_LOG)
+const fs = require("fs");
+const API = process.env.API || "http://localhost:8081/api";
+const KEY = process.env.BANK_WEBHOOK_KEY || "benve-webhook-demo-key";
+let pass = 0, fail = 0;
+const ck = (name, cond, extra) => { cond ? pass++ : fail++; console.log((cond ? "PASS" : "FAIL") + " - " + name + (cond ? "" : "  " + JSON.stringify(extra))); };
+const call = async (method, path, token, body, headers = {}) => {
+  const r = await fetch(API + path, { method, headers: { "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}), ...headers }, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  return { s: r.status, d: j.data, code: j.error?.code, msg: j.error?.message, raw: j };
+};
+const run = Date.now().toString(36);
+const register = async (tag) => (await call("POST", "/auth/register", null, { fullName: "Test " + tag, email: `${tag}-${run}@x.com`, phone: "0912345678", password: "123456" })).d;
+const login = async (email, password = "123456") => call("POST", "/auth/login", null, { email, password });
+const inMinutes = (m) => new Date(Date.now() + m * 60000).toISOString();
+const BANK = { bankName: "MB", accountNo: "123456789", accountName: "NGUYEN VAN A" };
+let txId = Date.now();
+const webhook = (bookingOrExchangeId, amount) => call("POST", "/webhooks/bank", null, { id: ++txId, transferType: "in", transferAmount: amount, content: "BENVE " + bookingOrExchangeId.slice(0, 8), referenceCode: "FT" + txId }, { Authorization: "Apikey " + KEY });
+
+(async () => {
+  const admin = (await login(process.env.ADMIN_EMAIL || "admin@benve.local", process.env.ADMIN_PASSWORD || "Admin@12345")).d.token;
+  const users = {};
+  for (const t of ["staff", "cus", "cus2"]) users[t] = await register(t);
+  const setRole = (t, role) => call("PATCH", `/admin/users/${users[t].user.id}/role`, admin, { role });
+  await setRole("staff", "STAFF");
+  ck("không còn vai trò nhà xe riêng", (await setRole("cus2", "OPERATOR")).code === "INVALID_ROLE");
+  const tok = {};
+  for (const t of Object.keys(users)) tok[t] = (await login(`${t}-${run}@x.com`)).d.token;
+  const { staff, cus, cus2 } = tok;
+  const op1 = admin; // một nhà xe: quản lý làm luôn việc của nhà xe
+
+  console.log("\n# Quản lý: tạo chuyến, lặp lại");
+  const mk = async (op, minutes, extra = {}) => (await call("POST", "/trips", op, { origin: "Huế " + run, destination: "Vinh", departure_time: inMinutes(minutes), bus_type: "Limousine", total_seats: 20, price: 200000, ...extra })).d;
+  const far = await mk(op1, 30 * 60), mid = await mk(op1, 10 * 60), soon = await mk(op1, 120), now = await mk(op1, 10), dearer = await mk(op1, 40 * 60, { price: 250000 }), cheaper = await mk(op1, 41 * 60, { price: 150000 });
+  const series = await mk(op1, 72 * 60, { repeat: "weekly", repeatCount: 4, origin: "Lặp " + run });
+  ck("tạo lặp hằng tuần ra 4 chuyến", series.created === 4, series);
+  r = await call("GET", "/operator/schedule", op1);
+  ck("quản lý thấy mọi chuyến, cùng một tên nhà xe", r.d.length >= 10 && r.d.every((t) => t.operator_name === "Nhà xe Quốc Khánh"), r.d?.length);
+
+  console.log("\n# Mã giảm giá");
+  const code = ("GIAM" + run).toUpperCase().slice(0, 20);
+  r = await call("POST", "/operator/coupons", op1, { code, type: "PERCENT", value: 10, maxUses: 1 }); ck("tạo mã 10%, 1 lượt", r.s === 201, r);
+  const hold = (t, trip, seats, extra = {}) => call("POST", "/bookings/hold", t, { tripId: trip.id, seatNumbers: seats, contactName: "Nguyễn Văn A", contactPhone: "0912345678", contactEmail: "a@x.com", ...extra });
+  const buy = async (t, trip, seats, extra) => { const h = await hold(t, trip, seats, extra); if (h.s !== 201) throw new Error(JSON.stringify(h.raw)); await webhook(h.d.id, Number(h.d.total_amount)); return (await call("GET", `/bookings/${h.d.id}`, t)).d; };
+  r = await hold(cus2, { id: far.id }, ["A20"], { couponCode: "KHONGCO" }); ck("mã không tồn tại bị từ chối", r.code === "INVALID_COUPON", r);
+  const b1 = await buy(cus, far, ["A1", "A2"], { couponCode: code.toLowerCase() });
+  ck("đơn được giảm 10% và xác nhận qua webhook", b1.status === "CONFIRMED" && Number(b1.total_amount) === 360000, b1);
+  r = await hold(cus2, far, ["A3"], { couponCode: code }); ck("hết lượt mã", r.code === "COUPON_USED_UP", r);
+  r = await hold(cus, far, ["Z9"]); ck("số ghế không tồn tại bị chặn", r.code === "INVALID_SEAT", r);
+
+  console.log("\n# Hủy vé và hoàn tiền");
+  const quote = async (b) => (await call("GET", `/bookings/${b.id}/cancel-quote`, cus)).d;
+  ck("còn 30 giờ: phí 20%", (await quote(b1)).feePercent === 20);
+  const bFar = await buy(cus, await mk(op1, 80 * 60), ["A1"]); ck("còn hơn 3 ngày: phí 15%", (await quote(bFar)).feePercent === 15);
+  const bSoon = await buy(cus, soon, ["A1"]); ck("còn 2 giờ: phí 30%", (await quote(bSoon)).feePercent === 30);
+  const bNow = await buy(cus, now, ["A1"]); ck("còn 10 phút: không hủy được", (await quote(bNow)).allowed === false);
+  r = await call("POST", `/bookings/${b1.id}/cancel`, cus2, {}); ck("người khác không hủy được", r.s === 403, r);
+  const oldTicket = (await call("GET", `/tickets/by-booking/${b1.id}`, cus)).d;
+  r = await call("POST", `/bookings/${b1.id}/cancel`, cus, {}); ck("hủy vé: phí 72.000, hoàn 288.000", r.d?.fee === 72000 && r.d?.refund === 288000, r);
+  r = await call("POST", `/bookings/${b1.id}/cancel`, cus, {}); ck("không hủy được lần 2", r.code === "CANCEL_NOT_ALLOWED", r);
+  ck("ghế đã nhả", (await hold(cus2, far, ["A1", "A2"])).s === 201);
+  r = await call("GET", `/tickets/lookup?code=${oldTicket.qr_code}`); ck("vé chuyển CANCELLED", r.d.status === "CANCELLED", r);
+
+  console.log("\n# Đổi chuyến");
+  const ex = (b, trip, seats, extra = {}) => call("POST", `/bookings/${b.id}/exchange`, cus, { tripId: trip.id, seatNumbers: seats, ...extra });
+  const b2 = await buy(cus, far, ["A5"]);
+  r = await ex(b2, series, ["A1"]); ck("khác tuyến bị chặn", r.code === "DIFFERENT_ROUTE", r);
+  r = await ex(bSoon, mid, ["A1"]); ck("còn dưới 4 tiếng không đổi được", r.code === "EXCHANGE_NOT_ALLOWED", r);
+  const before = (await call("GET", `/tickets/by-booking/${b2.id}`, cus)).d;
+  r = await ex(b2, dearer, ["A7"]); ck("đổi sang chuyến đắt hơn: phải trả thêm 50.000", r.d?.needPayment && Number(r.d.exchange.diff) === 50000, r);
+  const exId = r.d.exchange.id;
+  ck("ghế mới được giữ trong lúc chờ trả", (await hold(cus2, dearer, ["A7"])).code === "SEAT_ALREADY_HELD");
+  await webhook(exId, 50000);
+  let b2n = (await call("GET", `/bookings/${b2.id}`, cus)).d;
+  ck("trả đủ chênh lệch thì đơn sang chuyến mới", b2n.trip_id === dearer.id && b2n.seat_numbers === "A7" && Number(b2n.total_amount) === 250000, b2n);
+  const after = (await call("GET", `/tickets/by-booking/${b2.id}`, cus)).d;
+  ck("cấp mã vé mới, mã cũ hết hiệu lực", after.qr_code !== before.qr_code && (await call("GET", `/tickets/lookup?code=${before.qr_code}`)).s === 404, after);
+  r = await ex(b2, cheaper, ["A1"], BANK); ck("chỉ được đổi 1 lần", r.code === "EXCHANGE_NOT_ALLOWED", r);
+  const b3 = await buy(cus, far, ["A6"]);
+  r = await ex(b3, cheaper, ["A1"], BANK); ck("đổi sang chuyến rẻ hơn: tạo yêu cầu hoàn 50.000", r.d?.refund === 50000, r);
+
+  console.log("\n# Soát vé, khách vắng, đánh giá");
+  const b4 = await buy(cus, mid, ["A1"]), b5 = await buy(cus, mid, ["A2"]);
+  const t4 = (await call("GET", `/tickets/by-booking/${b4.id}`, cus)).d, t5 = (await call("GET", `/tickets/by-booking/${b5.id}`, cus)).d;
+  r = await call("GET", "/staff/boarding", staff); ck("nhân viên thấy chuyến của nhà xe mình", r.d.length > 0 && r.d.every((t) => String(t.operator_id) === "1"), r);
+  r = await call("POST", `/bookings/${b4.id}/review`, cus, { stars: 5 }); ck("chưa lên xe thì chưa đánh giá được", r.code === "NOT_BOARDED", r);
+  r = await call("POST", `/tickets/${t4.qr_code}/check-in`, staff); ck("nhân viên quầy không soát được", r.code === "WRONG_POSITION", r);
+  // Chỉ lơ xe được phân công mới soát được
+  const helperEmail = `loxe${Date.now()}@test.local`;
+  const hp = (await call("POST", "/operator/crew", op1, { name: "Lơ soát", phone: "0912345679", position: "ASSISTANT", email: helperEmail, password: "Matkhau123" })).d;
+  const loxe = (await call("POST", "/auth/login", null, { email: helperEmail, password: "Matkhau123" })).d.token;
+  const ride = (trip, ids) => call("PUT", `/operator/crew/trips/${trip.id}`, op1, { employeeIds: ids });
+  await ride(mid, [hp.id]);
+  r = await call("POST", `/tickets/${t4.qr_code}/check-in`, loxe); ck("lơ xe soát vé", r.d?.status === "USED", r);
+  r = await call("POST", `/tickets/${t5.qr_code}/no-show`, loxe); ck("đánh dấu vắng", r.d?.status === "NO_SHOW", r);
+  r = await call("GET", `/staff/trips/${mid.id}/manifest`, staff); ck("manifest có 1 đã lên, 1 vắng", r.d.passengers.filter((p) => p.boarded).length === 1 && r.d.passengers.filter((p) => p.noShow).length === 1, r);
+  ck("danh sách khách có số điện thoại", r.d.passengers.every((p) => p.contactPhone), r);
+  r = await call("POST", `/tickets/${t5.qr_code}/check-in`, loxe); ck("khách vắng đến kịp vẫn soát được", r.d?.status === "USED", r);
+  await ride(mid, []);
+  r = await call("POST", `/bookings/${b4.id}/cancel`, cus, BANK); ck("vé đã soát không hủy được", r.code === "TICKET_ALREADY_USED", r);
+  r = await call("POST", `/bookings/${b4.id}/review`, cus, { stars: 4, comment: "Xe sạch" }); ck("đánh giá sau khi lên xe", r.s === 201, r);
+  r = await call("POST", `/bookings/${b4.id}/review`, cus, { stars: 1 }); ck("không đánh giá 2 lần", r.code === "ALREADY_REVIEWED", r);
+  r = await call("GET", "/bookings/trips/ratings"); ck("điểm trung bình công khai", r.d.some((g) => g.operatorId === 1 && g.average === 4), r);
+  r = await call("GET", `/bookings/trips/${mid.id}/reviews`); ck("nhận xét công khai đã che tên", r.d[0]?.name === "N. V. A", r);
+
+  console.log("\n# Nhà xe dời giờ và hủy chuyến");
+  const b6 = await buy(cus, series, ["A1"]);
+  r = await call("POST", `/operator/schedule/${series.id}/reschedule`, op1, { departure_time: inMinutes(5000) }); ck("dời chuyến, báo 1 khách", r.d?.affected === 1, r);
+  ck("sau khi dời, khách được hủy miễn phí", (await quote(b6)).feePercent === 0);
+  r = await call("POST", `/operator/schedule/${series.id}/cancel`, op1, { reason: "Xe hỏng" }); ck("hủy chuyến", r.d?.affected === 1, r);
+  ck("không đặt được chuyến đã hủy", (await hold(cus, series, ["A2"])).code === "TRIP_CLOSED");
+  let mine = (await call("GET", "/bookings/mine", cus)).d.find((b) => b.id === b6.id);
+  ck("đơn bị hủy, hoàn 100%, có mã phiếu", mine.status === "CANCELLED" && Number(mine.refunds[0].amount) === 200000 && /^PH\d+-/.test(mine.refunds[0].code), mine);
+
+  console.log("\n# Lấp đầy, thống kê");
+  r = await call("GET", "/operator/occupancy", op1); ck("tỉ lệ lấp đầy của chuyến", r.d.find((o) => o.tripId === mid.id)?.sold === 2, r);
+  r = await call("GET", "/reports/summary", op1);
+  // b1 phí 36k; bSoon 200k; bNow 200k; b2 250k; b3 150k; b4 200k; b5 200k; b6 hoàn hết
+  ck("doanh thu thuần = 1.472.000", r.d.summary.today === 1472000, r.d.summary);
+
+  console.log("\n# Quản trị: đối soát, nhật ký, khóa tài khoản");
+  r = await call("GET", "/admin/finance/refunds", admin);
+  const pending = r.d.list.filter((x) => x.status === "PENDING" && x.user_id === String(users.cus.user.id));
+  ck("có 3 yêu cầu hoàn tiền chờ duyệt", pending.length === 3, pending);
+  const [slip, other] = pending;
+  r = await call("GET", "/staff/counter/refunds", staff); ck("quầy thấy phiếu chờ trả", r.d?.pending?.some((x) => x.code === slip.code && x.phone), r);
+  r = await call("GET", "/staff/counter/refunds", cus); ck("khách không xem được phiếu của quầy", r.s === 403, r);
+  r = await call("POST", `/staff/counter/refunds/${slip.id}/pay`, staff); ck("quầy trả tiền phiếu", r.s === 200, r);
+  r = await call("POST", `/staff/counter/refunds/${slip.id}/pay`, staff); ck("mỗi phiếu chỉ trả một lần", r.code === "REFUND_CLOSED", r);
+  r = await call("GET", "/admin/finance/refunds", admin);
+  const done = r.d.list.find((x) => x.id === slip.id);
+  ck("quản lý thấy phiếu đã trả, kèm người trả", done.status === "APPROVED" && !!done.paidBy, done);
+  ck("thống kê tiền đã trả hôm nay", r.d.stats.today.count === 1 && r.d.stats.today.total === Number(slip.amount) && r.d.stats.yesterday.total === 0 && r.d.stats.pending.count >= 2, r.d.stats);
+  r = await call("POST", `/admin/finance/refunds/${other.id}/approve`, admin, {}); ck("quản lý không còn duyệt phiếu", r.s === 404, r);
+  r = await call("GET", "/admin/finance/refunds", cus); ck("khách không vào được đối soát", r.s === 403, r);
+  await webhook("deadbeef", 1000);
+  r = await call("GET", "/admin/finance/transactions", admin); const tx = r.d.find((t) => !t.resolved_at && t.status === "UNMATCHED"); ck("giao dịch lạ nằm trong đối soát", !!tx, r);
+  r = await call("POST", `/admin/finance/transactions/${tx.id}/resolve`, admin, { note: "Đã chuyển trả" }); ck("đánh dấu đã xử lý", !!r.d?.resolved_at, r);
+  r = await call("PUT", "/admin/payment-settings", admin, { enabled: true, bankName: "MB", bin: "970422", accountNo: "111122223333", accountName: "BEN VE", memoPrefix: "BENVE" }); ck("sửa cấu hình thanh toán", r.s === 200, r);
+  const actions = (await call("GET", "/admin/audit", admin)).d.items.map((a) => a.action);
+  ck("nhật ký đủ các thao tác", ["CHANGE_ROLE", "UPDATE_PAYMENT_SETTING", "PAY_REFUND", "RESOLVE_TRANSACTION"].every((a) => actions.includes(a)), actions);
+  r = await call("PATCH", `/admin/users/${users.cus2.user.id}/lock`, admin, { locked: true }); ck("khóa tài khoản", r.d?.locked === true, r);
+  r = await call("GET", "/bookings/mine", cus2); ck("token cũ bị chặn ngay", r.code === "ACCOUNT_LOCKED", r);
+  r = await login(`cus2-${run}@x.com`); ck("không đăng nhập được khi bị khóa", r.code === "ACCOUNT_LOCKED", r);
+  await call("PATCH", `/admin/users/${users.cus2.user.id}/lock`, admin, { locked: false });
+  ck("mở khóa thì dùng lại được", (await call("GET", "/bookings/mine", cus2)).s === 200);
+  r = await call("GET", "/users/1"); ck("không lộ API người dùng nội bộ", r.s === 404, r);
+
+  console.log("\n# Hành khách thường đi, quên mật khẩu");
+  r = await call("POST", "/users/me/passengers", cus, { name: "Mẹ", phone: "0987654321" }); ck("lưu hành khách", r.s === 201, r);
+  const pid = r.d.id;
+  ck("người khác không xóa được", (await call("DELETE", `/users/me/passengers/${pid}`, cus2)).s === 404);
+  ck("chủ tài khoản xóa được", (await call("DELETE", `/users/me/passengers/${pid}`, cus)).s === 200);
+  const r1 = await call("POST", "/auth/forgot-password", null, { email: `cus-${run}@x.com` }), r2 = await call("POST", "/auth/forgot-password", null, { email: "khong-co@x.com" });
+  ck("email có và không có trả lời giống nhau", r1.d.message === r2.d.message);
+  if (process.env.NOTIFICATION_LOG) {
+    await new Promise((res) => setTimeout(res, 800));
+    const token = [...fs.readFileSync(process.env.NOTIFICATION_LOG, "utf8").matchAll(/reset-password\?token=([0-9a-f]{64})/g)].pop()[1];
+    ck("đặt lại mật khẩu bằng link trong email", (await call("POST", "/auth/reset-password", null, { token, password: "moi123456" })).s === 200);
+    ck("link chỉ dùng 1 lần", (await call("POST", "/auth/reset-password", null, { token, password: "khac123456" })).code === "INVALID_RESET_TOKEN");
+    ck("đăng nhập bằng mật khẩu mới", (await login(`cus-${run}@x.com`, "moi123456")).s === 200);
+  }
+  console.log("\n# Bán vé tại quầy");
+  const route = "Quầy " + run;
+  const cTrip = await mk(op1, 5 * 60, { origin: route, distance_km: 120, duration_minutes: 150 });
+  const day = new Date(new Date(cTrip.departure_time).getTime() + 7 * 3600 * 1000).toISOString().slice(0, 10);
+  r = await call("GET", `/staff/counter-trips?date=${day}`, staff); ck("nhân viên thấy chuyến để bán", r.d.some((t) => t.id === cTrip.id), r);
+  const sell = (extra = {}, t = staff) => call("POST", "/staff/counter/sell", t, { tripId: cTrip.id, seatNumbers: ["A1", "A2"], contactName: "Khách Quầy", contactPhone: "0912345678", method: "CASH", ...extra });
+  r = await sell({}, cus); ck("khách không dùng được quầy", r.s === 403, r);
+  r = await sell(); ck("bán vé tiền mặt, có mã vé ngay", r.s === 201 && r.d.booking.status === "CONFIRMED" && !!r.d.ticket.qr_code, r);
+  const counterTicket = r.d.ticket.qr_code;
+  r = await sell(); ck("không bán trùng ghế", r.code === "SEAT_ALREADY_SOLD", r);
+  r = await sell({ tripId: series.id, seatNumbers: ["A3"] }); ck("không bán chuyến đã hủy", r.code === "TRIP_CLOSED", r);
+  r = await call("GET", "/staff/counter/sales", staff); ck("tổng tiền mặt cuối ca", r.d.cash === 400000 && r.d.items.length === 1, r);
+  r = await call("GET", `/bookings/trips/availability?ids=${cTrip.id}`); ck("ghế trống công khai", r.d[cTrip.id].sort().join() === "A1,A2", r);
+  r = await call("GET", `/trips/${cTrip.id}`); ck("chuyến có quãng đường, thời gian", r.d.distance_km === 120 && r.d.duration_minutes === 150, r);
+  await ride(cTrip, [hp.id]);
+  r = await call("POST", `/tickets/${counterTicket}/check-in`, loxe); ck("vé quầy soát được", r.s === 200, r);
+  await ride(cTrip, []);
+  r = await call("GET", "/reports/summary", op1); ck("thống kê tách bán tại quầy", r.d.channels.COUNTER === 400000 && !r.d.byOperator, r.d?.channels);
+  const todayVn = new Date(Date.now() + 7 * 3600 * 1000).toISOString().slice(0, 10);
+  r = await call("GET", `/reports/invoices?from=${todayVn}&to=${todayVn}`, op1); ck("lọc hóa đơn hôm nay", r.d.length > 0, r);
+  r = await call("GET", "/reports/invoices?to=2020-01-01", op1); ck("lọc hóa đơn ngày cũ rỗng", r.d.length === 0, r);
+
+  console.log("\n# Nhân sự, phân công, chấm công");
+  const addCrew = (position, name) => call("POST", "/operator/crew", op1, { name, phone: "0912345678", position });
+  const driver = (await addCrew("DRIVER", "Tài A")).d, helper = (await addCrew("ASSISTANT", "Lơ B")).d;
+  ck("thêm tài xế, lơ xe", !!driver?.id && !!helper?.id);
+  const assign = (trip, ids, t = op1) => call("PUT", `/operator/crew/trips/${trip.id}`, t, { employeeIds: ids });
+  r = await assign(cTrip, [driver.id, helper.id]); ck("phân công lên chuyến", r.d?.count === 2, r);
+  const clash = await mk(op1, 6 * 60, { origin: route, duration_minutes: 60 });
+  r = await assign(clash, [driver.id]); ck("không phân công trùng giờ", r.code === "ASSIGN_REJECTED" && r.s === 409, r);
+  r = await call("GET", `/operator/crew/day?date=${day}`, op1); ck("xem phân công theo ngày", r.d.assignments.filter((a) => a.trip_id === cTrip.id).length === 2, r.d?.assignments);
+  const pay = { day: { CHECKER: 180000, DRIVER: 350000, ASSISTANT: 220000 } };
+  r = await call("PUT", "/admin/pay", staff, pay); ck("chỉ quản lý cấu hình lương", r.s === 403, r);
+  r = await call("PUT", "/admin/pay", admin, { day: {} }); ck("lương thiếu bị từ chối", r.s === 400, r);
+  r = await call("PUT", "/admin/pay", admin, pay); ck("admin lưu mức lương ngày", r.s === 200, r);
+  const mark = (action, date = todayVn) => call("POST", "/operator/crew/attendance", op1, { employeeId: driver.id, date, action });
+  r = await mark("assign"); ck("tài xế không phân ngày tay", r.code === "INVALID_INPUT", r);
+  ck("quản lý báo vắng và bỏ vắng tài xế", (await mark("absent")).s === 200 && (await mark("clear")).s === 200);
+  r = await mark("absent", "2099-01-01"); ck("không chấm cho ngày tương lai", r.code === "INVALID_INPUT", r);
+  r = await call("POST", "/staff/attendance/check-in", staff, {}); ck("nhân viên không tự chấm được", r.code === "MANAGER_ONLY", r);
+  const me = (await call("GET", "/staff/attendance", staff), (await call("GET", "/operator/crew", op1)).d.find((x) => x.name === "Test staff"));
+  const dayMark = (action, date = todayVn) => call("POST", "/operator/crew/attendance", op1, { employeeId: me.id, date, action });
+  r = await dayMark("absent"); ck("chưa phân ngày thì không báo vắng được", r.code === "NOT_ASSIGNED", r);
+  ck("phân ngày tới rồi bỏ", (await dayMark("assign", "2099-01-01")).s === 200 && (await dayMark("clear", "2099-01-01")).s === 200);
+  ck("phân ngày, báo vắng, bỏ vắng", (await dayMark("assign")).s === 200 && (await dayMark("absent")).s === 200 && (await dayMark("present")).s === 200);
+  r = await call("GET", "/staff/salary", staff); ck("nhân viên xem lương tháng", r.d.summary.salary === 180000 && r.d.rows.length === 1, r.d);
+  r = await call("GET", "/operator/crew/timesheet", op1);
+  ck("bảng công và lương tháng", r.d.rows.find((x) => x.employeeId === driver.id)?.salary === 0 && r.d.rows.some((x) => x.name === "Test staff" && x.days === 1), r.d);
+  r = await call("GET", `/reports/range?from=${todayVn}&to=${todayVn}`, op1); ck("báo cáo một ngày", r.d.totals.invoices > 0 && r.d.byDay.length === 1 && !r.d.byOperator, r.d?.totals);
+  r = await call("GET", "/reports/range?from=abc&to=x", op1); ck("khoảng ngày sai bị từ chối", r.s === 400, r);
+  r = await call("GET", "/staff/counter-trips?all=1", staff); ck("quầy xem toàn bộ lịch trình", r.d.length > 0, r);
+  r = await call("GET", `/admin/audit?date=${todayVn}&action=CHANGE_ROLE&page=1`, admin); ck("nhật ký lọc theo ngày và loại", r.d.total > 0 && r.d.items.every((a) => a.action === "CHANGE_ROLE") && r.d.items.length <= 20, r.d);
+  r = await call("GET", "/admin/audit?date=2020-01-01", admin); ck("ngày không có nhật ký", r.d.total === 0, r.d);
+
+  console.log(`\n${pass} pass, ${fail} fail`);
+  process.exit(fail ? 1 : 0);
+})().catch((e) => { console.error(e); process.exit(1); });

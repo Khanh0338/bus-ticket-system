@@ -1,0 +1,9 @@
+{
+  "name": "notification-service",
+  "version": "1.0.0",
+  "main": "index.js",
+  "dependencies": {
+    "nodemailer": "^6.9.14",
+    "express": "^4.19.2"
+  }
+}
