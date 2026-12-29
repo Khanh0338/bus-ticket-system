@@ -1,3 +1,4 @@
+	// Hiển thị vé điện tử
 import React, { useEffect, useState } from "react";
 import { Link, useLocation, useParams } from "react-router-dom";
 import { tripApi, bookingApi, ticketApi } from "../api.js";

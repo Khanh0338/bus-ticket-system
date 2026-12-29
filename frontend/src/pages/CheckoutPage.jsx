@@ -1,3 +1,4 @@
+// Thanh toán bằng mã QR
 import { seatText } from "../lib/seats.js";
 import React, { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
